@@ -112,7 +112,7 @@ function scribeStop() {
 function scribeCancel() { try { rec.mr.onstop = null; rec.mr.stop(); rec.stream.getTracks().forEach((t) => t.stop()); } catch {} }
 async function scribe(blob, type) {
   const fd = new FormData();
-  fd.append('model_id', 'scribe_v1');
+  fd.append('model_id', 'scribe_v3');
   // no language_code: Scribe detects the language, so Marathi stays Marathi
   fd.append('tag_audio_events', 'false');
   fd.append('file', blob, type.includes('mp4') ? 'speech.m4a' : 'speech.webm');
@@ -297,11 +297,17 @@ $('testBtn').onclick = async () => {
   } else out.push('Anthropic: no key');
   if (S.elevenKey) {
     try {
-      const r = await fetch('https://api.elevenlabs.io/v1/text-to-speech/' + encodeURIComponent(S.voiceId), {
-        method: 'POST', headers: { 'xi-api-key': S.elevenKey, 'content-type': 'application/json' },
-        body: JSON.stringify({ text: 'Hi', model_id: 'eleven_flash_v2_5' }),
-      });
-      out.push(r.ok ? 'ElevenLabs ✓' : 'ElevenLabs ✗ ' + r.status);
+      // 1 s of silence as a WAV: checks the key can use Speech to Text
+      const n = 16000, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
+      const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+      w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+      v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true);
+      v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+      const fd = new FormData();
+      fd.append('model_id', 'scribe_v3');
+      fd.append('file', new Blob([b], { type: 'audio/wav' }), 'test.wav');
+      const r = await fetch('https://api.elevenlabs.io/v1/speech-to-text', { method: 'POST', headers: { 'xi-api-key': S.elevenKey }, body: fd });
+      out.push(r.ok ? 'ElevenLabs ✓' : 'ElevenLabs ✗ ' + r.status + (r.status === 401 ? ' (key wrong or missing Speech to Text access)' : ''));
     } catch { out.push('ElevenLabs ✗'); }
   } else out.push('ElevenLabs: no key');
   $('testResult').textContent = out.join(' · ');
