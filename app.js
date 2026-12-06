@@ -7,7 +7,7 @@ const $ = (id) => document.getElementById(id);
 const DEFAULTS = {
   anthropicKey: '', elevenKey: '',
   model: 'claude-haiku-5-5',
-  voiceId: 'JBFqnCBsd6RMkjVDRZzb',
+  voiceId: 'cgSgspJ2msm6clMCkdW9', // Jessica: female, bright, warm
   sttEngine: 'scribe',
   lang: 'en-AU',
   emailTo: '',
@@ -25,6 +25,8 @@ function loadSettings() {
   } catch { return { ...DEFAULTS }; }
 }
 let S = loadSettings();
+// The old default was a male voice (George); move anyone still on it to the new female default.
+if (S.voiceId === 'JBFqnCBsd6RMkjVDRZzb') S.voiceId = DEFAULTS.voiceId;
 const save = () => { try { localStorage.setItem('w2w2', JSON.stringify(S)); } catch {} };
 
 const TEXT_FIELDS = ['anthropicKey', 'elevenKey', 'sttEngine', 'lang', 'voiceId', 'model', 'emailTo'];
@@ -151,20 +153,37 @@ function phoneStop() {
 }
 
 // ---------- tidy up with Claude ----------
-const PROMPT = `You turn rough dictated speech into a clear message the speaker can send or have read aloud.
+const PROMPT = `You turn rough dictated speech into a clear, well-structured English message the speaker can send or have read aloud.
 The speaker may have a speech difficulty, so the dictation can contain misheard words, repeats, fillers and broken sentences.
-The speaker often mixes languages (for example English and Marathi, or Hindi).
-Rules:
-- Keep every part in the language it was spoken in. Never translate. Never drop words because they are not English.
-- Keep Marathi and Hindi in Devanagari script. If an Indian-language word arrives in Latin letters, keep it as written.
+The speaker speaks Marathi, English, or a mix of both (sometimes Hindi too).
+
+Language:
+- Always write the final message in natural, plain English, even if every word was spoken in Marathi or Hindi.
+- Translate the meaning faithfully. Never drop a part because it was not in English.
+- Names of people, places, foods and relationship words with no good English equivalent (for example "Aai", "Baba", "Tai", "puja") may stay as they are, written in Latin letters. Never output Devanagari script.
+
+Content:
 - Keep the speaker's meaning, voice and first person. Do not add facts, greetings or sign-offs they did not say.
 - Fix clearly misheard words from context. Remove fillers and repeats.
-- Short input: one or two plain sentences. Several points: short sentences, or a simple list with "-" bullets.
 - If you are given an existing message plus more dictation, merge them into one message.
-- Output only the message. No preamble, no quotes, no headings.`;
 
-async function tidy(content) {
-  if (!S.anthropicKey) throw new Error('Add your Anthropic key in Settings, or turn off Tidy up.');
+Structure (decide fresh for every message, pick whatever reads most clearly):
+- One idea: one or two plain sentences, no list.
+- Several separate points, items or requests: a short intro line if useful, then "- " bullet points.
+- Steps, an order of events or a ranked list: a numbered list ("1. ", "2. ").
+- A longer message with distinct parts: short paragraphs separated by a blank line.
+- Use plain text only: no bold, no headings, no markdown symbols other than "- " and "1. ".
+
+Output only the message. No preamble, no quotes, no notes about translation.`;
+
+// Used when Tidy up is off: a literal translation only, so the result is still English.
+const TRANSLATE_PROMPT = `Translate the user's dictated text into plain English, as literally as possible.
+It may be Marathi, Hindi, English or a mix. Keep English parts exactly as they are.
+Do not tidy, reorder, summarise or add anything. Never output Devanagari script.
+Output only the translation.`;
+
+async function tidy(content, system = PROMPT) {
+  if (!S.anthropicKey) throw new Error('Add your Anthropic key in Settings so messages can be turned into English.');
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -173,7 +192,7 @@ async function tidy(content) {
       'anthropic-version': '2023-06-01',
       'anthropic-dangerous-direct-browser-access': 'true',
     },
-    body: JSON.stringify({ model: S.model, max_tokens: 800, system: PROMPT, messages: [{ role: 'user', content }] }),
+    body: JSON.stringify({ model: S.model, max_tokens: 1000, system, messages: [{ role: 'user', content }] }),
   });
   if (!res.ok) throw new Error('Tidy-up error ' + res.status + '. Check the Anthropic key in Settings.');
   const data = await res.json();
@@ -189,24 +208,47 @@ function stopSpeaking() {
   if (window.speechSynthesis) speechSynthesis.cancel();
   setSpeaking(false);
 }
+// Phone's built-in voice: prefer a female English voice, a little brighter than default.
+const FEMALE = /female|woman|samantha|karen|moira|tessa|veena|zira|aria|jenny|libby|natasha|sonia|hazel|susan|serena|fiona|victoria|allison|ava|-x-(?:sfg|tpc|iol|cxx|ene|end)|#female/i;
+function pickVoice() {
+  const all = (window.speechSynthesis && speechSynthesis.getVoices()) || [];
+  const en = all.filter((v) => /^en[-_]/i.test(v.lang));
+  const pref = (l) => en.filter((v) => v.lang.replace('_', '-').toLowerCase() === l.toLowerCase());
+  for (const pool of [pref('en-IN'), pref(S.lang.startsWith('en') ? S.lang : 'en-AU'), pref('en-GB'), pref('en-US'), en]) {
+    const f = pool.find((v) => FEMALE.test(v.name + ' ' + v.voiceURI));
+    if (f) return f;
+  }
+  return null;
+}
+if (window.speechSynthesis) speechSynthesis.onvoiceschanged = () => {};
 function phoneVoice(text) {
   if (!window.speechSynthesis) return;
   const u = new SpeechSynthesisUtterance(text);
-  u.lang = DEV.test(text) ? 'hi-IN' : S.lang;
+  const v = pickVoice();
+  if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'en-IN';
+  u.pitch = 1.15; u.rate = 1.0; // a touch higher and lighter sounds happier
   u.onend = () => setSpeaking(false);
   setSpeaking(true); speechSynthesis.speak(u);
 }
+// Lists read better aloud without the "-" markers; each item becomes its own sentence.
+const forSpeech = (t) => t.split('\n').map((l) => l.replace(/^\s*[-•*]\s+/, '').trim()).filter(Boolean)
+  .map((l) => (/[.!?:,]$/.test(l) ? l : l + '.')).join(' ');
 async function speak(text) {
   stopSpeaking();
   if (!text) return;
+  text = forSpeech(text);
   if (!S.elevenKey) return phoneVoice(text);
   setSpeaking(true);
   try {
     const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(S.voiceId)}?output_format=mp3_44100_128`, {
       method: 'POST',
       headers: { 'xi-api-key': S.elevenKey, 'content-type': 'application/json', accept: 'audio/mpeg' },
-      // eleven_v3 covers Marathi; flash is faster and cheaper for English-only
-      body: JSON.stringify({ text, model_id: DEV.test(text) ? 'eleven_v3' : 'eleven_flash_v2_5' }),
+      // Messages are always English now. Multilingual v2 honours "style", which gives a warmer, happier read.
+      body: JSON.stringify({
+        text,
+        model_id: 'eleven_multilingual_v2',
+        voice_settings: { stability: 0.35, similarity_boost: 0.8, style: 0.5, use_speaker_boost: true },
+      }),
     });
     if (!res.ok) throw new Error();
     const url = URL.createObjectURL(await res.blob());
@@ -248,10 +290,12 @@ async function finish() {
     if (S.llmOn) {
       out = await tidy(prev ? `Existing message:\n${prev}\n\nMore dictation to add:\n${heard}` : heard);
     } else {
-      out = prev ? prev + ' ' + heard : heard;
+      // Tidy up off: show what was heard, but still in English
+      const raw = DEV.test(heard) ? await tidy(heard, TRANSLATE_PROMPT) : heard;
+      out = prev ? prev + ' ' + raw : raw;
     }
     $('text').value = out;
-    $('note').textContent = DEV.test(out) ? 'Kept in the languages you spoke' : '';
+    $('note').textContent = DEV.test(heard) ? 'Translated into English' : '';
     adding = false;
     setState('result');
     if (S.voiceOn) speak(out);
