@@ -46,6 +46,68 @@ function readForm() {
 }
 const useScribe = () => S.sttEngine === 'scribe' && S.elevenKey;
 
+// ---------- API problems: plain-language diagnosis + warning banner ----------
+class ApiError extends Error {
+  constructor(service, kind, title, detail, status) { super(title + '. ' + detail); Object.assign(this, { service, kind, title, detail, status }); }
+}
+const HOME = { Anthropic: 'console.anthropic.com', ElevenLabs: 'elevenlabs.io', Google: 'console.cloud.google.com' };
+async function apiError(service, res) {
+  let body = ''; try { body = await res.text(); } catch {}
+  const b = body.toLowerCase(), st = res.status, home = HOME[service];
+  const e = (kind, title, detail) => new ApiError(service, kind, title, detail, st);
+  if (st >= 500 || st === 529) return e('outage', `${service} is down or overloaded`, 'This is on their side, not yours. Try again in a few minutes.');
+  if (service === 'Anthropic') {
+    if (/credit balance|insufficient|billing/.test(b)) return e('credits', 'Anthropic credits have run out', `Top up at ${home} → Billing. Messages can't be turned into English until then.`);
+    if (st === 401) return e('key', 'Anthropic key is invalid or expired', `Make a new key at ${home} → API keys and paste it into Settings.`);
+    if (st === 403) return e('key', 'Anthropic key is not allowed to do this', `Check the key's workspace and permissions at ${home}.`);
+    if (st === 404 && /model/.test(b)) return e('setting', 'Tidy-up model name not recognised', 'Open Settings → More and set the model back to claude-haiku-5-5.');
+    if (st === 429 && /spend|monthly|usage limit/.test(b)) return e('credits', 'Anthropic monthly spend limit reached', `Raise the limit at ${home} → Limits, or wait for next month.`);
+    if (st === 429) return e('busy', 'Anthropic: too many requests', 'Wait a minute and try again.');
+  }
+  if (service === 'ElevenLabs') {
+    if (st === 402 || /quota|credit|exceeds your|character limit|insufficient/.test(b)) return e('credits', 'ElevenLabs credits have run out', `This key or account has used its credits. Top up or raise the key's credit limit at ${home} → API keys.`);
+    if (/missing_permission|permission/.test(b)) return e('key', 'ElevenLabs key is missing a permission', `At ${home} → API keys, give this key Speech to Text access (and Text to Speech if it reads aloud).`);
+    if (st === 401 || /invalid_api_key|invalid api key/.test(b)) return e('key', 'ElevenLabs key is invalid or was deleted', `Make a new key at ${home} → API keys and paste it into Settings.`);
+    if (st === 429) return e('busy', 'ElevenLabs: too many requests', 'Wait a minute and try again.');
+  }
+  if (service === 'Google') {
+    if (/expired/.test(b)) return e('key', 'Google voice key has expired', `Make a new key at ${home} → Credentials and paste it into Settings.`);
+    if (/api key not valid|api_key_invalid/.test(b)) return e('key', 'Google voice key is invalid', `Check the key at ${home} → Credentials, or make a new one.`);
+    if (/billing/.test(b)) return e('credits', 'Google Cloud billing is off', `The free trial may have ended or the card failed. Fix it at ${home} → Billing.`);
+    if (/referer|referrer/.test(b)) return e('key', 'Google key is blocking this website', 'In the key\'s restrictions, allow https://juubito899.github.io/*');
+    if (/service_disabled|has not been used|is disabled|api_key_service_blocked/.test(b)) return e('key', 'Text-to-Speech is not enabled for this key', `At ${home}, enable "Cloud Text-to-Speech API" and allow it in the key's API restrictions.`);
+    if (st === 429 || /quota/.test(b)) return e('credits', 'Google voice quota reached', `The free or set quota is used up. Check ${home} → Quotas.`);
+  }
+  const snippet = body.replace(/\s+/g, ' ').slice(0, 140);
+  return e('other', `${service} error ${st}`, snippet || 'Unexpected reply. Try again, then use Test keys in Settings.');
+}
+// fetch that turns "no connection" into a clear message too
+async function net(service, url, opts) {
+  try { return await fetch(url, opts); }
+  catch { throw new ApiError(service, 'offline', 'No connection to ' + service, 'Check the phone has internet (Wi-Fi or mobile data), then try again.', 0); }
+}
+
+// Problems are remembered until that service works again, so the warning survives a restart.
+let problems = {};
+try { problems = JSON.parse(localStorage.getItem('w2wProblems') || '{}'); } catch {}
+const saveProblems = () => { try { localStorage.setItem('w2wProblems', JSON.stringify(problems)); } catch {} };
+function showAlert() {
+  const list = Object.values(problems).filter((p) => !p.dismissed).sort((a, b) => b.at - a.at);
+  const box = $('alert');
+  if (!list.length) { box.hidden = true; return; }
+  const p = list[0];
+  $('alertTitle').textContent = p.title;
+  $('alertDetail').textContent = p.detail + (list.length > 1 ? ` (+${list.length - 1} more problem${list.length > 2 ? 's' : ''}: see Test keys in Settings)` : '');
+  box.dataset.kind = p.kind;
+  box.hidden = false;
+}
+function report(err, extra) {
+  if (!(err instanceof ApiError)) return;
+  problems[err.service] = { service: err.service, kind: err.kind, title: err.title, detail: err.detail + (extra || ''), at: Date.now() };
+  saveProblems(); showAlert();
+}
+function cleared(service) { if (problems[service]) { delete problems[service]; saveProblems(); showAlert(); } }
+
 // ---------- view state ----------
 const app = $('app');
 let state = 'idle';      // idle | listening | working | result
@@ -120,10 +182,11 @@ async function scribe(blob, type) {
   // no language_code: Scribe detects the language, so Marathi stays Marathi
   fd.append('tag_audio_events', 'false');
   fd.append('file', blob, type.includes('mp4') ? 'speech.m4a' : 'speech.webm');
-  const res = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
+  const res = await net('ElevenLabs', 'https://api.elevenlabs.io/v1/speech-to-text', {
     method: 'POST', headers: { 'xi-api-key': S.elevenKey }, body: fd,
   });
-  if (!res.ok) throw new Error('Listening service error ' + res.status + '. Check the ElevenLabs key in Settings.');
+  if (!res.ok) throw await apiError('ElevenLabs', res);
+  cleared('ElevenLabs');
   const data = await res.json();
   return (data.text || '').trim();
 }
@@ -186,7 +249,7 @@ Output only the translation.`;
 
 async function tidy(content, system = PROMPT) {
   if (!S.anthropicKey) throw new Error('Add your Anthropic key in Settings so messages can be turned into English.');
-  const res = await fetch('https://api.anthropic.com/v1/messages', {
+  const res = await net('Anthropic', 'https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
       'content-type': 'application/json',
@@ -196,7 +259,8 @@ async function tidy(content, system = PROMPT) {
     },
     body: JSON.stringify({ model: S.model, max_tokens: 1000, system, messages: [{ role: 'user', content }] }),
   });
-  if (!res.ok) throw new Error('Tidy-up error ' + res.status + '. Check the Anthropic key in Settings.');
+  if (!res.ok) throw await apiError('Anthropic', res);
+  cleared('Anthropic');
   const data = await res.json();
   return (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
 }
@@ -239,7 +303,7 @@ const forSpeech = (t) => t.split('\n').map((l) => l.replace(/^\s*[-•*]\s+/, ''
 const GOOGLE_FALLBACKS = ['en-US-Chirp3-HD-Zephyr', 'en-IN-Wavenet-A'];
 let googleWorking = null;
 async function googleTTS(text, voiceName) {
-  const res = await fetch('https://texttospeech.googleapis.com/v1/text:synthesize?key=' + encodeURIComponent(S.googleKey), {
+  const res = await net('Google', 'https://texttospeech.googleapis.com/v1/text:synthesize?key=' + encodeURIComponent(S.googleKey), {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
@@ -248,7 +312,8 @@ async function googleTTS(text, voiceName) {
       audioConfig: { audioEncoding: 'MP3' },
     }),
   });
-  if (!res.ok) { const e = new Error('Google voice error ' + res.status); e.status = res.status; throw e; }
+  if (!res.ok) throw await apiError('Google', res);
+  cleared('Google');
   const data = await res.json();
   if (!data.audioContent) throw new Error('Google voice returned no audio');
   return 'data:audio/mp3;base64,' + data.audioContent;
@@ -258,12 +323,12 @@ async function googleSpeak(text) {
   let last;
   for (const v of tries) {
     try { const src = await googleTTS(text, v); googleWorking = v; return src; }
-    catch (e) { last = e; if (e.status && e.status !== 400 && e.status !== 404) break; } // only retry on an unknown voice
+    catch (e) { last = e; if (!(e.kind === 'other' && (e.status === 400 || e.status === 404))) break; } // only retry on an unknown voice
   }
   throw last;
 }
 async function elevenSpeak(text) {
-  const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(S.voiceId)}?output_format=mp3_44100_128`, {
+  const res = await net('ElevenLabs', `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(S.voiceId)}?output_format=mp3_44100_128`, {
     method: 'POST',
     headers: { 'xi-api-key': S.elevenKey, 'content-type': 'application/json', accept: 'audio/mpeg' },
     // Multilingual v2 honours "style", which gives a warmer, happier read.
@@ -273,7 +338,8 @@ async function elevenSpeak(text) {
       voice_settings: { stability: 0.35, similarity_boost: 0.8, style: 0.5, use_speaker_boost: true },
     }),
   });
-  if (!res.ok) throw new Error('ElevenLabs voice error ' + res.status);
+  if (!res.ok) throw await apiError('ElevenLabs', res);
+  cleared('ElevenLabs');
   return URL.createObjectURL(await res.blob());
 }
 async function speak(text) {
@@ -289,7 +355,7 @@ async function speak(text) {
     audio = new Audio(src);
     audio.onended = () => { setSpeaking(false); if (src.startsWith('blob:')) URL.revokeObjectURL(src); audio = null; };
     await audio.play();
-  } catch { phoneVoice(text); }
+  } catch (e) { report(e, " Reading with the phone's own voice for now."); phoneVoice(text); }
 }
 
 // ---------- main flow ----------
@@ -334,8 +400,10 @@ async function finish() {
     setState('result');
     if (S.voiceOn) speak(out);
   } catch (e) {
-    if (adding) { adding = false; setState('result'); $('note').textContent = e.message; }
-    else { setState('idle'); hint(e.message, true); }
+    const short = e instanceof ApiError ? e.title + '. See the warning above.' : e.message;
+    report(e);
+    if (adding) { adding = false; setState('result'); $('note').textContent = short; }
+    else { setState('idle'); hint(short, true); }
   } finally {
     releaseAwake();
   }
@@ -369,33 +437,49 @@ $('settingsBtn').onclick = () => { fillForm(); $('testResult').textContent = '';
 $('saveBtn').onclick = () => readForm();
 $('testBtn').onclick = async () => {
   readForm();
-  const out = [];
-  if (S.anthropicKey) {
-    try { await tidy('um so I I wanted to say hello'); out.push('Anthropic ✓'); } catch (e) { out.push('Anthropic ✗'); }
-  } else out.push('Anthropic: no key');
-  if (S.elevenKey) {
-    try {
-      // 1 s of silence as a WAV: checks the key can use Speech to Text
-      const n = 16000, b = new ArrayBuffer(44 + n * 2), v = new DataView(b);
-      const w = (o, s) => [...s].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
-      w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true);
-      v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true);
-      v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
-      const fd = new FormData();
-      fd.append('model_id', 'scribe_v3');
-      fd.append('file', new Blob([b], { type: 'audio/wav' }), 'test.wav');
-      const r = await fetch('https://api.elevenlabs.io/v1/speech-to-text', { method: 'POST', headers: { 'xi-api-key': S.elevenKey }, body: fd });
-      out.push(r.ok ? 'ElevenLabs ✓' : 'ElevenLabs ✗ ' + r.status + (r.status === 401 ? ' (key wrong or missing Speech to Text access)' : ''));
-    } catch { out.push('ElevenLabs ✗'); }
-  } else out.push('ElevenLabs: no key');
-  if (S.googleKey) {
-    try { await googleSpeak('Hi'); out.push('Google voice ✓' + (googleWorking !== S.googleVoice ? ' (using ' + googleWorking + ')' : '')); }
-    catch (e) { out.push('Google voice ✗ ' + (e.status || '') + (e.status === 403 ? ' (enable the Text-to-Speech API, check the key restrictions)' : '')); }
-  } else out.push('Google voice: no key');
-  $('testResult').textContent = out.join(' · ');
+  const box = $('testResult');
+  box.textContent = 'Checking…';
+  const lines = [];
+  const check = async (name, has, fn) => {
+    if (!has) { lines.push(`– ${name}: no key added`); return; }
+    try { const note = await fn(); lines.push(`✓ ${name}: working${note ? ' ' + note : ''}`); }
+    catch (e) { report(e); lines.push(`✗ ${name}: ${e instanceof ApiError ? e.title + '. ' + e.detail : e.message}`); }
+  };
+  await check('Anthropic (English tidy-up)', S.anthropicKey, async () => { await tidy('um so I I wanted to say hello'); });
+  await check('ElevenLabs (listening)', S.elevenKey, async () => {
+    // 1 s of silence as a WAV: checks the key can use Speech to Text and has credit
+    const n = 16000, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
+    const w = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+    w(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); w(8, 'WAVEfmt '); v.setUint32(16, 16, true);
+    v.setUint16(20, 1, true); v.setUint16(22, 1, true); v.setUint32(24, 16000, true); v.setUint32(28, 32000, true);
+    v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
+    await scribe(new Blob([buf], { type: 'audio/wav' }), 'audio/wav');
+  });
+  await check('Google (read aloud)', S.googleKey, async () => {
+    await googleSpeak('Hi');
+    return googleWorking !== S.googleVoice ? `(using ${googleWorking})` : '';
+  });
+  box.textContent = lines.join('\n');
+  box.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 };
 
+// ---------- last updated (time of the last push to GitHub) ----------
+function showUpdated(iso) {
+  const d = new Date(iso);
+  if (isNaN(d)) return;
+  $('updated').textContent = 'Updated ' + d.toLocaleString('en-AU', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+}
+try { const c = localStorage.getItem('w2wUpdated'); if (c) showUpdated(c); } catch {}
+fetch('https://api.github.com/repos/juubito899/whisper-to-words', { cache: 'no-store' })
+  .then((r) => (r.ok ? r.json() : null))
+  .then((j) => { if (j && j.pushed_at) { showUpdated(j.pushed_at); try { localStorage.setItem('w2wUpdated', j.pushed_at); } catch {} } })
+  .catch(() => {});
+
+$('alertSettings').onclick = () => $('settingsBtn').click();
+$('alertClose').onclick = () => { Object.values(problems).forEach((p) => { p.dismissed = true; }); saveProblems(); showAlert(); };
+
 // first run
+showAlert();
 setState('idle');
 if (!S.anthropicKey && !S.elevenKey) hint('First time? Tap the settings icon, top right, to add your keys.');
 

@@ -1,5 +1,5 @@
 // Network-first so updates show up straight away; cache is only an offline fallback.
-const CACHE = 'w2w-v4';
+const CACHE = 'w2w-v5';
 const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png', 'img/orb.webp'];
 
 self.addEventListener('install', (e) => {

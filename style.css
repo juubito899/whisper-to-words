@@ -26,7 +26,19 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
   display: flex; flex-direction: column;
   padding: max(14px, env(safe-area-inset-top)) 22px max(18px, env(safe-area-inset-bottom));
 }
-.top { display: flex; justify-content: flex-end; min-height: 44px; }
+.top { display: flex; justify-content: space-between; align-items: center; min-height: 44px; }
+.updated { font-size: 12px; color: var(--m); opacity: .7; font-variant-numeric: tabular-nums; }
+
+/* problem warning: credits out, key expired, offline */
+.alert { display: flex; gap: 12px; align-items: flex-start; margin: 6px 0 4px; padding: 14px 16px;
+  border-radius: 18px; background: rgba(255, 92, 120, .14); border: 1px solid rgba(255, 130, 150, .45); color: #ffe3e8; }
+.alert[data-kind=busy], .alert[data-kind=outage], .alert[data-kind=offline] { background: rgba(255, 190, 90, .12); border-color: rgba(255, 200, 120, .45); color: #fff1dc; }
+.alert > svg { width: 22px; height: 22px; margin-top: 2px; color: currentColor; }
+.alert strong { display: block; font-size: 16px; font-weight: 500; }
+.alert p { margin: 4px 0 0; font-size: 14px; line-height: 1.4; opacity: .9; }
+.alert-row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.alert-row button { min-height: 40px; padding: 0 14px; border-radius: 999px; border: 1px solid rgba(255,255,255,.3); font-size: 14px; }
+.alert-row button:first-child { background: #ffe3e8; color: #2a0f1a; border: 0; font-weight: 600; }
 .icon { width: 44px; height: 44px; display: grid; place-items: center; color: var(--m); margin-right: -10px; }
 .icon svg { width: 22px; height: 22px; }
 
@@ -98,6 +110,7 @@ dialog::backdrop { background: rgba(5,2,12,.7); }
 details summary { color: var(--m); cursor: pointer; min-height: 32px; }
 details label { margin-top: 10px; }
 .small { margin: 0; font-size: 13px; color: var(--m); }
+#testResult { white-space: pre-line; color: var(--f); line-height: 1.5; }
 .row { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
 .ghost, .primary { min-height: 44px; padding: 0 16px; border-radius: 999px; border: 1px solid var(--line); }
 .primary { background: var(--a); color: #170f30; border: 0; font-weight: 600; }
