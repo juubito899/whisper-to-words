@@ -58,6 +58,24 @@
 
       <label>Anthropic API key<input type="password" id="anthropicKey" autocomplete="off" placeholder="sk-ant-..."></label>
       <label>ElevenLabs API key<input type="password" id="elevenKey" autocomplete="off" placeholder="sk_..."></label>
+      <label>Google voice key<input type="password" id="googleKey" autocomplete="off" placeholder="AIza..."></label>
+      <label>Read aloud with
+        <select id="ttsEngine">
+          <option value="google">Google voice (natural, nearly free)</option>
+          <option value="eleven">ElevenLabs voice</option>
+          <option value="phone">Phone's own voice (free)</option>
+        </select>
+      </label>
+      <label>Google voice
+        <select id="googleVoice">
+          <option value="en-IN-Chirp3-HD-Zephyr">Zephyr, Indian English (bright)</option>
+          <option value="en-IN-Chirp3-HD-Leda">Leda, Indian English (youthful)</option>
+          <option value="en-IN-Chirp3-HD-Aoede">Aoede, Indian English (breezy)</option>
+          <option value="en-AU-Chirp3-HD-Zephyr">Zephyr, Australian English (bright)</option>
+          <option value="en-US-Chirp3-HD-Zephyr">Zephyr, US English (bright)</option>
+          <option value="en-IN-Wavenet-A">Classic Indian English (WaveNet)</option>
+        </select>
+      </label>
 
       <label>Dictation
         <select id="sttEngine">

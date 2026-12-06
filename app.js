@@ -5,7 +5,9 @@
 const $ = (id) => document.getElementById(id);
 
 const DEFAULTS = {
-  anthropicKey: '', elevenKey: '',
+  anthropicKey: '', elevenKey: '', googleKey: '',
+  ttsEngine: 'google',          // google | eleven | phone
+  googleVoice: 'en-IN-Chirp3-HD-Zephyr', // bright, friendly female
   model: 'claude-haiku-5-5',
   voiceId: 'cgSgspJ2msm6clMCkdW9', // Jessica: female, bright, warm
   sttEngine: 'scribe',
@@ -29,7 +31,7 @@ let S = loadSettings();
 if (S.voiceId === 'JBFqnCBsd6RMkjVDRZzb') S.voiceId = DEFAULTS.voiceId;
 const save = () => { try { localStorage.setItem('w2w2', JSON.stringify(S)); } catch {} };
 
-const TEXT_FIELDS = ['anthropicKey', 'elevenKey', 'sttEngine', 'lang', 'voiceId', 'model', 'emailTo'];
+const TEXT_FIELDS = ['anthropicKey', 'elevenKey', 'googleKey', 'ttsEngine', 'googleVoice', 'sttEngine', 'lang', 'voiceId', 'model', 'emailTo'];
 const BOOL_FIELDS = ['llmOn', 'voiceOn'];
 function fillForm() {
   TEXT_FIELDS.forEach((f) => { $(f).value = S[f] || ''; });
@@ -233,27 +235,59 @@ function phoneVoice(text) {
 // Lists read better aloud without the "-" markers; each item becomes its own sentence.
 const forSpeech = (t) => t.split('\n').map((l) => l.replace(/^\s*[-•*]\s+/, '').trim()).filter(Boolean)
   .map((l) => (/[.!?:,]$/.test(l) ? l : l + '.')).join(' ');
+// Google Cloud Text-to-Speech. Tries the chosen voice, then safe fallbacks, remembering what worked.
+const GOOGLE_FALLBACKS = ['en-US-Chirp3-HD-Zephyr', 'en-IN-Wavenet-A'];
+let googleWorking = null;
+async function googleTTS(text, voiceName) {
+  const res = await fetch('https://texttospeech.googleapis.com/v1/text:synthesize?key=' + encodeURIComponent(S.googleKey), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      input: { text },
+      voice: { languageCode: voiceName.split('-').slice(0, 2).join('-'), name: voiceName },
+      audioConfig: { audioEncoding: 'MP3' },
+    }),
+  });
+  if (!res.ok) { const e = new Error('Google voice error ' + res.status); e.status = res.status; throw e; }
+  const data = await res.json();
+  if (!data.audioContent) throw new Error('Google voice returned no audio');
+  return 'data:audio/mp3;base64,' + data.audioContent;
+}
+async function googleSpeak(text) {
+  const tries = [googleWorking || S.googleVoice, ...GOOGLE_FALLBACKS].filter((v, i, a) => v && a.indexOf(v) === i);
+  let last;
+  for (const v of tries) {
+    try { const src = await googleTTS(text, v); googleWorking = v; return src; }
+    catch (e) { last = e; if (e.status && e.status !== 400 && e.status !== 404) break; } // only retry on an unknown voice
+  }
+  throw last;
+}
+async function elevenSpeak(text) {
+  const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(S.voiceId)}?output_format=mp3_44100_128`, {
+    method: 'POST',
+    headers: { 'xi-api-key': S.elevenKey, 'content-type': 'application/json', accept: 'audio/mpeg' },
+    // Multilingual v2 honours "style", which gives a warmer, happier read.
+    body: JSON.stringify({
+      text,
+      model_id: 'eleven_multilingual_v2',
+      voice_settings: { stability: 0.35, similarity_boost: 0.8, style: 0.5, use_speaker_boost: true },
+    }),
+  });
+  if (!res.ok) throw new Error('ElevenLabs voice error ' + res.status);
+  return URL.createObjectURL(await res.blob());
+}
 async function speak(text) {
   stopSpeaking();
   if (!text) return;
   text = forSpeech(text);
-  if (!S.elevenKey) return phoneVoice(text);
+  const has = { google: !!S.googleKey, eleven: !!S.elevenKey, phone: true };
+  const engine = [S.ttsEngine, 'google', 'eleven', 'phone'].find((e) => has[e]);
+  if (engine === 'phone') return phoneVoice(text);
   setSpeaking(true);
   try {
-    const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(S.voiceId)}?output_format=mp3_44100_128`, {
-      method: 'POST',
-      headers: { 'xi-api-key': S.elevenKey, 'content-type': 'application/json', accept: 'audio/mpeg' },
-      // Messages are always English now. Multilingual v2 honours "style", which gives a warmer, happier read.
-      body: JSON.stringify({
-        text,
-        model_id: 'eleven_multilingual_v2',
-        voice_settings: { stability: 0.35, similarity_boost: 0.8, style: 0.5, use_speaker_boost: true },
-      }),
-    });
-    if (!res.ok) throw new Error();
-    const url = URL.createObjectURL(await res.blob());
-    audio = new Audio(url);
-    audio.onended = () => { setSpeaking(false); URL.revokeObjectURL(url); audio = null; };
+    const src = engine === 'google' ? await googleSpeak(text) : await elevenSpeak(text);
+    audio = new Audio(src);
+    audio.onended = () => { setSpeaking(false); if (src.startsWith('blob:')) URL.revokeObjectURL(src); audio = null; };
     await audio.play();
   } catch { phoneVoice(text); }
 }
@@ -354,6 +388,10 @@ $('testBtn').onclick = async () => {
       out.push(r.ok ? 'ElevenLabs ✓' : 'ElevenLabs ✗ ' + r.status + (r.status === 401 ? ' (key wrong or missing Speech to Text access)' : ''));
     } catch { out.push('ElevenLabs ✗'); }
   } else out.push('ElevenLabs: no key');
+  if (S.googleKey) {
+    try { await googleSpeak('Hi'); out.push('Google voice ✓' + (googleWorking !== S.googleVoice ? ' (using ' + googleWorking + ')' : '')); }
+    catch (e) { out.push('Google voice ✗ ' + (e.status || '') + (e.status === 403 ? ' (enable the Text-to-Speech API, check the key restrictions)' : '')); }
+  } else out.push('Google voice: no key');
   $('testResult').textContent = out.join(' · ');
 };
 

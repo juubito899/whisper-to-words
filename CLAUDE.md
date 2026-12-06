@@ -2,7 +2,7 @@
 
 Full handover: https://claude.ai/artifact/GPHnNgvYuuGbHJogSZ5A5P
 
-- Static web app for Yash's mum: tap orb → record → ElevenLabs Scribe v3 (no language set, keeps Marathi) → Claude Haiku tidy-up (always outputs English, structured as sentences or lists) → WhatsApp / email / read aloud / copy.
+- Static web app for Yash's mum: tap orb → record → ElevenLabs Scribe v3 (no language set, keeps Marathi) → Claude Haiku tidy-up (always outputs English, structured as sentences or lists) → WhatsApp / email / read aloud (Google Cloud TTS Chirp 3 HD by default, ElevenLabs or phone voice as options) / copy.
 - Live at https://juubito899.github.io/whisper-to-words/ (GitHub Pages from `main`). Push to `main` to deploy.
 - No server. API keys live only in the phone's localStorage (`w2w2`); never put keys in code.
 - Design: Midnight Note (dark aubergine, marbled orb `img/orb.webp`, Instrument Serif + Sora). Keep it light: no backdrop blur, motion only while listening/working.
