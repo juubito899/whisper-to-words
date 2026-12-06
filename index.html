@@ -71,7 +71,7 @@
 
       <label>Anthropic API key<input type="password" id="anthropicKey" autocomplete="off" placeholder="sk-ant-..."></label>
       <label>ElevenLabs API key<input type="password" id="elevenKey" autocomplete="off" placeholder="sk_..."></label>
-      <label>Google voice key<input type="password" id="googleKey" autocomplete="off" placeholder="AIza..."></label>
+      <label>Google key (listening and voice)<input type="password" id="googleKey" autocomplete="off" placeholder="AIza..."></label>
       <label>Read aloud with
         <select id="ttsEngine">
           <option value="google">Google voice (natural, nearly free)</option>
@@ -90,10 +90,18 @@
         </select>
       </label>
 
-      <label>Dictation
+      <label>Listening
         <select id="sttEngine">
-          <option value="scribe">ElevenLabs: hears any language, mixed too</option>
+          <option value="google">Google: Marathi, English and Hindi</option>
+          <option value="scribe">ElevenLabs: any language, mixed too</option>
           <option value="phone">Phone's own: free, one language at a time</option>
+        </select>
+      </label>
+      <label>Google: main spoken language
+        <select id="googleLang">
+          <option value="mr-IN">Marathi (also hears English, Hindi)</option>
+          <option value="en-IN">English (also hears Marathi, Hindi)</option>
+          <option value="hi-IN">Hindi (also hears Marathi, English)</option>
         </select>
       </label>
       <label>Phone dictation language

@@ -10,7 +10,8 @@ const DEFAULTS = {
   googleVoice: 'en-IN-Chirp3-HD-Zephyr', // bright, friendly female
   model: 'claude-haiku-5-5',
   voiceId: 'cgSgspJ2msm6clMCkdW9', // Jessica: female, bright, warm
-  sttEngine: 'scribe',
+  sttEngine: 'google',          // google | scribe | phone
+  googleLang: 'mr-IN',          // main spoken language for Google listening
   lang: 'en-AU',
   emailTo: '',
   llmOn: true,
@@ -31,7 +32,7 @@ let S = loadSettings();
 if (S.voiceId === 'JBFqnCBsd6RMkjVDRZzb') S.voiceId = DEFAULTS.voiceId;
 const save = () => { try { localStorage.setItem('w2w2', JSON.stringify(S)); } catch {} };
 
-const TEXT_FIELDS = ['anthropicKey', 'elevenKey', 'googleKey', 'ttsEngine', 'googleVoice', 'sttEngine', 'lang', 'voiceId', 'model', 'emailTo'];
+const TEXT_FIELDS = ['anthropicKey', 'elevenKey', 'googleKey', 'ttsEngine', 'googleVoice', 'sttEngine', 'googleLang', 'lang', 'voiceId', 'model', 'emailTo'];
 const BOOL_FIELDS = ['llmOn', 'voiceOn'];
 function fillForm() {
   TEXT_FIELDS.forEach((f) => { $(f).value = S[f] || ''; });
@@ -44,13 +45,19 @@ function readForm() {
   if (!S.voiceId) S.voiceId = DEFAULTS.voiceId;
   save();
 }
-const useScribe = () => S.sttEngine === 'scribe' && S.elevenKey;
+// One-time switch of existing installs from ElevenLabs listening to Google listening.
+if (!S.sttToGoogle) { S.sttEngine = 'google'; S.sttToGoogle = true; save(); }
+// Which listening engine to use: the chosen one if its key is there, else the next that works.
+function sttMode() {
+  const has = { google: !!S.googleKey, scribe: !!S.elevenKey, phone: true };
+  return [S.sttEngine, 'google', 'scribe', 'phone'].find((e) => has[e]);
+}
 
 // ---------- API problems: plain-language diagnosis + warning banner ----------
 class ApiError extends Error {
   constructor(service, kind, title, detail, status) { super(title + '. ' + detail); Object.assign(this, { service, kind, title, detail, status }); }
 }
-const HOME = { Anthropic: 'console.anthropic.com', ElevenLabs: 'elevenlabs.io', Google: 'console.cloud.google.com' };
+const HOME = { Anthropic: 'console.anthropic.com', ElevenLabs: 'elevenlabs.io', Google: 'console.cloud.google.com', 'Google listening': 'console.cloud.google.com' };
 async function apiError(service, res) {
   let body = ''; try { body = await res.text(); } catch {}
   const b = body.toLowerCase(), st = res.status, home = HOME[service];
@@ -70,13 +77,14 @@ async function apiError(service, res) {
     if (st === 401 || /invalid_api_key|invalid api key/.test(b)) return e('key', 'ElevenLabs key is invalid or was deleted', `Make a new key at ${home} → API keys and paste it into Settings.`);
     if (st === 429) return e('busy', 'ElevenLabs: too many requests', 'Wait a minute and try again.');
   }
-  if (service === 'Google') {
-    if (/expired/.test(b)) return e('key', 'Google voice key has expired', `Make a new key at ${home} → Credentials and paste it into Settings.`);
-    if (/api key not valid|api_key_invalid/.test(b)) return e('key', 'Google voice key is invalid', `Check the key at ${home} → Credentials, or make a new one.`);
+  if (service.startsWith('Google')) {
+    const listen = service === 'Google listening', what = listen ? 'Google listening' : 'Google voice', api = listen ? 'Cloud Speech-to-Text API' : 'Cloud Text-to-Speech API';
+    if (/expired/.test(b)) return e('key', 'Google key has expired', `Make a new key at ${home} → Credentials and paste it into Settings (Google key).`);
+    if (/api key not valid|api_key_invalid/.test(b)) return e('key', 'Google key is invalid', `Check the key at ${home} → Credentials, or make a new one.`);
     if (/billing/.test(b)) return e('credits', 'Google Cloud billing is off', `The free trial may have ended or the card failed. Fix it at ${home} → Billing.`);
     if (/referer|referrer/.test(b)) return e('key', 'Google key is blocking this website', 'In the key\'s restrictions, allow https://juubito899.github.io/*');
-    if (/service_disabled|has not been used|is disabled|api_key_service_blocked/.test(b)) return e('key', 'Text-to-Speech is not enabled for this key', `At ${home}, enable "Cloud Text-to-Speech API" and allow it in the key's API restrictions.`);
-    if (st === 429 || /quota/.test(b)) return e('credits', 'Google voice quota reached', `The free or set quota is used up. Check ${home} → Quotas.`);
+    if (/service_disabled|has not been used|is disabled|api_key_service_blocked|blocked/.test(b)) return e('key', `${api.replace('Cloud ', '')} is not enabled for this key`, `At ${home}, enable "${api}" and allow it in the key's API restrictions.`);
+    if (st === 429 || /quota/.test(b)) return e('credits', `${what} quota reached`, `The free or set quota is used up. Check ${home} → Quotas.`);
   }
   const snippet = body.replace(/\s+/g, ' ').slice(0, 140);
   return e('other', `${service} error ${st}`, snippet || 'Unexpected reply. Try again, then use Test keys in Settings.');
@@ -164,16 +172,67 @@ async function scribeStart() {
   rec.mr.ondataavailable = (e) => { if (e.data.size) rec.chunks.push(e.data); };
   rec.mr.start(1000);
 }
-function scribeStop() {
+function scribeStop(transcribe = scribe) {
   return new Promise((resolve, reject) => {
     rec.mr.onstop = async () => {
       rec.stream.getTracks().forEach((t) => t.stop());
       const type = rec.mr.mimeType || 'audio/webm';
       const blob = new Blob(rec.chunks, { type });
-      try { resolve(await scribe(blob, type)); } catch (e) { reject(e); }
+      try { resolve(await transcribe(blob, type)); } catch (e) { reject(e); }
     };
     rec.mr.stop();
   });
+}
+
+// ---------- dictation B: Google Cloud Speech-to-Text (same Google key as the voice) ----------
+// Audio is decoded on the phone to 16 kHz mono PCM (works for Chrome's webm and Safari's mp4),
+// then sent in pieces of up to 55 s, because the quick "recognize" call takes at most 60 s.
+async function toPcm16k(blob) {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  const ctx = new AC();
+  let buf;
+  try { buf = await ctx.decodeAudioData(await blob.arrayBuffer()); } finally { try { ctx.close(); } catch {} }
+  const off = new OfflineAudioContext(1, Math.max(1, Math.ceil(buf.duration * 16000)), 16000);
+  const src = off.createBufferSource(); src.buffer = buf; src.connect(off.destination); src.start();
+  const f = (await off.startRendering()).getChannelData(0);
+  const pcm = new Int16Array(f.length);
+  for (let i = 0; i < f.length; i++) { const x = Math.max(-1, Math.min(1, f[i])); pcm[i] = x < 0 ? x * 0x8000 : x * 0x7fff; }
+  return pcm;
+}
+function b64(int16) {
+  const u8 = new Uint8Array(int16.buffer, int16.byteOffset, int16.byteLength);
+  let bin = '';
+  for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+const G_LANGS = ['mr-IN', 'en-IN', 'hi-IN'];
+async function googleRecognize(pcm) {
+  const primary = S.googleLang || 'mr-IN';
+  const res = await net('Google listening', 'https://speech.googleapis.com/v1p1beta1/speech:recognize?key=' + encodeURIComponent(S.googleKey), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      config: {
+        encoding: 'LINEAR16', sampleRateHertz: 16000, audioChannelCount: 1,
+        languageCode: primary,
+        alternativeLanguageCodes: G_LANGS.filter((l) => l !== primary), // lets Google switch between Marathi, English, Hindi
+        enableAutomaticPunctuation: true,
+      },
+      audio: { content: b64(pcm) },
+    }),
+  });
+  if (!res.ok) throw await apiError('Google listening', res);
+  cleared('Google listening');
+  const data = await res.json();
+  return (data.results || []).map((r) => (r.alternatives && r.alternatives[0] ? r.alternatives[0].transcript : '')).join(' ').trim();
+}
+async function googleListen(blob) {
+  let pcm;
+  try { pcm = await toPcm16k(blob); }
+  catch { throw new Error("Couldn't read the recording on this phone. Try again, or switch Listening in Settings."); }
+  const step = 55 * 16000, parts = [];
+  for (let i = 0; i < pcm.length; i += step) parts.push(await googleRecognize(pcm.subarray(i, i + step)));
+  return parts.filter(Boolean).join(' ').trim();
 }
 function scribeCancel() { try { rec.mr.onstop = null; rec.mr.stop(); rec.stream.getTracks().forEach((t) => t.stop()); } catch {} }
 async function scribe(blob, type) {
@@ -362,7 +421,7 @@ async function speak(text) {
 async function begin() {
   stopSpeaking();
   try {
-    if (useScribe()) await scribeStart(); else phoneStart();
+    if (sttMode() === 'phone') phoneStart(); else await scribeStart();
   } catch (e) {
     const msg = e && e.name === 'NotAllowedError' ? 'Microphone is blocked. Allow it for this site in Chrome settings.' : e.message;
     setState(adding ? 'result' : 'idle');
@@ -379,7 +438,8 @@ async function finish() {
   stopTimer();
   setState('working');
   try {
-    const heard = useScribe() ? await scribeStop() : await phoneStop();
+    const mode = sttMode();
+    const heard = mode === 'google' ? await scribeStop(googleListen) : mode === 'scribe' ? await scribeStop() : await phoneStop();
     if (!heard) {
       releaseAwake();
       if (adding) { adding = false; setState('result'); $('note').textContent = "Didn't catch anything that time."; return; }
@@ -446,7 +506,7 @@ $('testBtn').onclick = async () => {
     catch (e) { report(e); lines.push(`✗ ${name}: ${e instanceof ApiError ? e.title + '. ' + e.detail : e.message}`); }
   };
   await check('Anthropic (English tidy-up)', S.anthropicKey, async () => { await tidy('um so I I wanted to say hello'); });
-  await check('ElevenLabs (listening)', S.elevenKey, async () => {
+  await check('ElevenLabs (backup listening)', S.elevenKey, async () => {
     // 1 s of silence as a WAV: checks the key can use Speech to Text and has credit
     const n = 16000, buf = new ArrayBuffer(44 + n * 2), v = new DataView(buf);
     const w = (o, t) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
@@ -455,6 +515,7 @@ $('testBtn').onclick = async () => {
     v.setUint16(32, 2, true); v.setUint16(34, 16, true); w(36, 'data'); v.setUint32(40, n * 2, true);
     await scribe(new Blob([buf], { type: 'audio/wav' }), 'audio/wav');
   });
+  await check('Google (listening)', S.googleKey, async () => { await googleRecognize(new Int16Array(16000)); });
   await check('Google (read aloud)', S.googleKey, async () => {
     await googleSpeak('Hi');
     return googleWorking !== S.googleVoice ? `(using ${googleWorking})` : '';
