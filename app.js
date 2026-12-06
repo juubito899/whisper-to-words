@@ -1,152 +1,170 @@
-// Whisper to Words — speak, clean up with an LLM, then copy / speak / send.
-// Keys live only in this browser's localStorage. No server.
+// Whisper to Words — Midnight note.
+// Speak → transcribe (any language) → tidy up with Claude → copy / read aloud / WhatsApp / email.
+// No server: keys live only in this browser's localStorage.
 
 const $ = (id) => document.getElementById(id);
 
 const DEFAULTS = {
-  anthropicKey: '',
+  anthropicKey: '', elevenKey: '',
   model: 'claude-haiku-5-5',
-  elevenKey: '',
   voiceId: 'JBFqnCBsd6RMkjVDRZzb',
-  sttEngine: 'phone',
+  sttEngine: 'scribe',
   lang: 'en-AU',
   emailTo: '',
   llmOn: true,
   voiceOn: false,
 };
 
-// ---------- settings ----------
+// ---------- settings (v2 store; carries keys over from v1) ----------
 function loadSettings() {
-  try { return { ...DEFAULTS, ...JSON.parse(localStorage.getItem('w2w') || '{}') }; }
-  catch { return { ...DEFAULTS }; }
-}
-function saveSettings() {
-  try { localStorage.setItem('w2w', JSON.stringify(S)); } catch { /* private mode */ }
+  try {
+    const v2 = localStorage.getItem('w2w2');
+    if (v2) return { ...DEFAULTS, ...JSON.parse(v2) };
+    const v1 = JSON.parse(localStorage.getItem('w2w') || '{}');
+    return { ...DEFAULTS, anthropicKey: v1.anthropicKey || '', elevenKey: v1.elevenKey || '', emailTo: v1.emailTo || '' };
+  } catch { return { ...DEFAULTS }; }
 }
 let S = loadSettings();
+const save = () => { try { localStorage.setItem('w2w2', JSON.stringify(S)); } catch {} };
 
-const FIELDS = ['anthropicKey', 'model', 'elevenKey', 'voiceId', 'sttEngine', 'lang', 'emailTo'];
-function fillSettingsForm() { FIELDS.forEach((f) => { $(f).value = S[f] || ''; }); }
-function readSettingsForm() {
-  FIELDS.forEach((f) => { S[f] = $(f).value.trim(); });
+const TEXT_FIELDS = ['anthropicKey', 'elevenKey', 'sttEngine', 'lang', 'voiceId', 'model', 'emailTo'];
+const BOOL_FIELDS = ['llmOn', 'voiceOn'];
+function fillForm() {
+  TEXT_FIELDS.forEach((f) => { $(f).value = S[f] || ''; });
+  BOOL_FIELDS.forEach((f) => { $(f).checked = !!S[f]; });
+}
+function readForm() {
+  TEXT_FIELDS.forEach((f) => { S[f] = $(f).value.trim(); });
+  BOOL_FIELDS.forEach((f) => { S[f] = $(f).checked; });
   if (!S.model) S.model = DEFAULTS.model;
   if (!S.voiceId) S.voiceId = DEFAULTS.voiceId;
-  saveSettings();
+  save();
 }
+const useScribe = () => S.sttEngine === 'scribe' && S.elevenKey;
 
-// ---------- UI state ----------
-const startBtn = $('startBtn');
-let state = 'idle'; // idle | recording | processing
+// ---------- view state ----------
+const app = $('app');
+let state = 'idle';      // idle | listening | working | result
+let adding = false;      // true when recording more for the current message
+let timer = null, t0 = 0;
 
-function setStatus(msg) { $('status').textContent = msg; }
+const H = {
+  idle: 'What would you like to say?',
+  listening: "I'm listening.",
+  adding: 'Go on, I’m listening.',
+  working: 'One moment.',
+};
+function hint(html, err) { $('hint').innerHTML = html; $('hint').classList.toggle('err', !!err); }
 function setState(next) {
   state = next;
-  startBtn.classList.toggle('recording', next === 'recording');
-  startBtn.classList.toggle('busy', next === 'processing');
-  startBtn.disabled = next === 'processing';
-  $('startLabel').textContent = next === 'recording' ? 'Stop' : next === 'processing' ? 'Working…' : 'Start';
-  startBtn.setAttribute('aria-label', next === 'recording' ? 'Stop recording' : 'Start recording');
+  app.dataset.state = next;
+  const showResult = next === 'result';
+  $('talk').hidden = showResult;
+  $('result').hidden = !showResult;
+  if (next === 'idle') { $('headline').textContent = H.idle; hint('Tap the orb, then speak'); }
+  if (next === 'listening') { $('headline').textContent = adding ? H.adding : H.listening; }
+  if (next === 'working') { $('headline').textContent = H.working; hint(S.llmOn ? 'Tidying up your words' : 'Writing it down'); }
+  $('orbBtn').setAttribute('aria-label', next === 'listening' ? 'Finish recording' : 'Start recording');
 }
-
-// ---------- dictation: phone (Web Speech API) ----------
-const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-const phone = { rec: null, want: false, text: '', session: '', done: null };
-
-function phoneStart() {
-  if (!SR) throw new Error('This browser has no built-in dictation. Use Chrome, or switch Dictation to ElevenLabs Scribe in Settings.');
-  phone.text = ''; phone.session = ''; phone.want = true;
-  const rec = new SR();
-  rec.lang = S.lang;
-  // One utterance per session, restarted until Stop. Avoids Android Chrome's
-  // duplicated-text bug with continuous mode.
-  rec.continuous = false;
-  rec.interimResults = true;
-  rec.onresult = (e) => {
-    phone.session = Array.from(e.results).map((r) => r[0].transcript).join(' ');
-    setStatus((phone.text + ' ' + phone.session).trim() || 'Listening…');
+function startTimer() {
+  t0 = Date.now();
+  const tick = () => {
+    const s = Math.floor((Date.now() - t0) / 1000);
+    hint(`<span class="t">${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}</span> · tap to finish`);
   };
-  rec.onerror = (e) => {
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-      phone.want = false;
-      setStatus('Microphone blocked. Allow mic access for this site in Chrome settings.');
-    } else if (e.error === 'network') {
-      phone.want = false;
-      setStatus('Dictation needs internet. Check the connection.');
-    }
-    // 'no-speech' and 'aborted' just fall through to onend → restart
-  };
-  rec.onend = () => {
-    if (phone.session.trim()) phone.text = (phone.text + ' ' + phone.session.trim()).trim();
-    phone.session = '';
-    if (phone.want) {
-      try { rec.start(); return; } catch { /* fall through */ }
-    }
-    if (phone.done) { const d = phone.done; phone.done = null; d(phone.text); }
-  };
-  phone.rec = rec;
-  rec.start();
+  tick(); timer = setInterval(tick, 500);
 }
-function phoneStop() {
-  return new Promise((resolve) => {
-    phone.want = false;
-    phone.done = resolve;
-    try { phone.rec.stop(); } catch { resolve(phone.text); }
-    setTimeout(() => { if (phone.done) { phone.done = null; resolve(phone.text); } }, 2500);
-  });
+function stopTimer() { clearInterval(timer); timer = null; }
+
+// ---------- keep the screen on while recording ----------
+let wakeLock = null;
+async function keepAwake() {
+  try { if ('wakeLock' in navigator) wakeLock = await navigator.wakeLock.request('screen'); } catch {}
 }
+function releaseAwake() { try { wakeLock && wakeLock.release(); } catch {} wakeLock = null; }
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && (state === 'listening' || state === 'working')) keepAwake();
+});
 
-// ---------- dictation: ElevenLabs Scribe (record, then upload) ----------
-const scribe = { rec: null, chunks: [], stream: null };
-
+// ---------- dictation A: ElevenLabs Scribe (any language, auto-detected) ----------
+const rec = { mr: null, chunks: [], stream: null };
 async function scribeStart() {
-  if (!S.elevenKey) throw new Error('Add your ElevenLabs key in Settings to use Scribe.');
-  scribe.stream = await navigator.mediaDevices.getUserMedia({
+  rec.stream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
   const mime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'].find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m)) || '';
-  scribe.chunks = [];
-  scribe.rec = new MediaRecorder(scribe.stream, mime ? { mimeType: mime } : undefined);
-  scribe.rec.ondataavailable = (e) => { if (e.data.size) scribe.chunks.push(e.data); };
-  scribe.rec.start();
-  setStatus('Recording… press Stop when done.');
+  rec.chunks = [];
+  rec.mr = new MediaRecorder(rec.stream, mime ? { mimeType: mime } : undefined);
+  rec.mr.ondataavailable = (e) => { if (e.data.size) rec.chunks.push(e.data); };
+  rec.mr.start(1000);
 }
 function scribeStop() {
   return new Promise((resolve, reject) => {
-    scribe.rec.onstop = async () => {
-      scribe.stream.getTracks().forEach((t) => t.stop());
-      const type = scribe.rec.mimeType || 'audio/webm';
-      const blob = new Blob(scribe.chunks, { type });
-      try { resolve(await scribeTranscribe(blob, type)); } catch (err) { reject(err); }
+    rec.mr.onstop = async () => {
+      rec.stream.getTracks().forEach((t) => t.stop());
+      const type = rec.mr.mimeType || 'audio/webm';
+      const blob = new Blob(rec.chunks, { type });
+      try { resolve(await scribe(blob, type)); } catch (e) { reject(e); }
     };
-    scribe.rec.stop();
+    rec.mr.stop();
   });
 }
-async function scribeTranscribe(blob, type) {
-  setStatus('Transcribing…');
+function scribeCancel() { try { rec.mr.onstop = null; rec.mr.stop(); rec.stream.getTracks().forEach((t) => t.stop()); } catch {} }
+async function scribe(blob, type) {
   const fd = new FormData();
   fd.append('model_id', 'scribe_v1');
-  fd.append('language_code', S.lang.split('-')[0]);
+  // no language_code: Scribe detects the language, so Marathi stays Marathi
+  fd.append('tag_audio_events', 'false');
   fd.append('file', blob, type.includes('mp4') ? 'speech.m4a' : 'speech.webm');
   const res = await fetch('https://api.elevenlabs.io/v1/speech-to-text', {
     method: 'POST', headers: { 'xi-api-key': S.elevenKey }, body: fd,
   });
-  if (!res.ok) throw new Error('Scribe error ' + res.status + ': ' + (await res.text()).slice(0, 160));
+  if (!res.ok) throw new Error('Listening service error ' + res.status + '. Check the ElevenLabs key in Settings.');
   const data = await res.json();
   return (data.text || '').trim();
 }
 
-// ---------- LLM cleanup (Anthropic, called straight from the browser) ----------
-const CLEANUP_PROMPT = `You turn rough dictated speech into a clear message the speaker can send or have read aloud.
-The speaker may have a speech difficulty, so the dictation can contain misheard words, repeats, fillers and broken sentences.
-Rules:
-- Keep the speaker's meaning, voice and first person. Do not add facts, greetings or sign-offs they did not say.
-- Fix misheard words when the intended word is clear from context. Remove fillers and repeats.
-- Short input → one or two plain sentences. Longer input with several points → short sentences or a simple list with "-" bullets.
-- Reply in the same language as the dictation.
-- Output only the cleaned message. No preamble, no quotes, no markdown headings.`;
+// ---------- dictation B: the phone's own (one language) ----------
+const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+const ph = { r: null, want: false, text: '', session: '', done: null };
+function phoneStart() {
+  if (!SR) throw new Error("This browser can't do dictation. Add an ElevenLabs key in Settings.");
+  ph.text = ''; ph.session = ''; ph.want = true;
+  const r = new SR();
+  r.lang = S.lang; r.continuous = false; r.interimResults = true;
+  r.onresult = (e) => { ph.session = Array.from(e.results).map((x) => x[0].transcript).join(' '); };
+  r.onerror = (e) => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'network') ph.want = false; };
+  r.onend = () => {
+    if (ph.session.trim()) ph.text = (ph.text + ' ' + ph.session.trim()).trim();
+    ph.session = '';
+    if (ph.want) { try { r.start(); return; } catch {} }
+    if (ph.done) { const d = ph.done; ph.done = null; d(ph.text); }
+  };
+  ph.r = r; r.start();
+}
+function phoneStop() {
+  return new Promise((resolve) => {
+    ph.want = false; ph.done = resolve;
+    try { ph.r.stop(); } catch { resolve(ph.text); }
+    setTimeout(() => { if (ph.done) { ph.done = null; resolve(ph.text); } }, 2500);
+  });
+}
 
-async function cleanUp(raw) {
-  if (!S.anthropicKey) throw new Error('Add your Anthropic key in Settings, or turn off "LLM active".');
+// ---------- tidy up with Claude ----------
+const PROMPT = `You turn rough dictated speech into a clear message the speaker can send or have read aloud.
+The speaker may have a speech difficulty, so the dictation can contain misheard words, repeats, fillers and broken sentences.
+The speaker often mixes languages (for example English and Marathi, or Hindi).
+Rules:
+- Keep every part in the language it was spoken in. Never translate. Never drop words because they are not English.
+- Keep Marathi and Hindi in Devanagari script. If an Indian-language word arrives in Latin letters, keep it as written.
+- Keep the speaker's meaning, voice and first person. Do not add facts, greetings or sign-offs they did not say.
+- Fix clearly misheard words from context. Remove fillers and repeats.
+- Short input: one or two plain sentences. Several points: short sentences, or a simple list with "-" bullets.
+- If you are given an existing message plus more dictation, merge them into one message.
+- Output only the message. No preamble, no quotes, no headings.`;
+
+async function tidy(content) {
+  if (!S.anthropicKey) throw new Error('Add your Anthropic key in Settings, or turn off Tidy up.');
   const res = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -155,145 +173,142 @@ async function cleanUp(raw) {
       'anthropic-version': '2023-06-01',
       'anthropic-dangerous-direct-browser-access': 'true',
     },
-    body: JSON.stringify({
-      model: S.model,
-      max_tokens: 600,
-      system: CLEANUP_PROMPT,
-      messages: [{ role: 'user', content: raw }],
-    }),
+    body: JSON.stringify({ model: S.model, max_tokens: 800, system: PROMPT, messages: [{ role: 'user', content }] }),
   });
-  if (!res.ok) throw new Error('Cleanup error ' + res.status + ': ' + (await res.text()).slice(0, 160));
+  if (!res.ok) throw new Error('Tidy-up error ' + res.status + '. Check the Anthropic key in Settings.');
   const data = await res.json();
   return (data.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('').trim();
 }
 
-// ---------- text to speech ----------
+// ---------- read aloud ----------
 let audio = null;
-function setSpeaking(on) { $('speakLabel').textContent = on ? 'Stop' : 'Speak out'; }
-
+const DEV = /[ऀ-ॿ]/;
+function setSpeaking(on) { $('speakLabel').textContent = on ? 'Stop reading' : 'Read aloud'; }
 function stopSpeaking() {
   if (audio) { audio.pause(); audio = null; }
   if (window.speechSynthesis) speechSynthesis.cancel();
   setSpeaking(false);
 }
-function speakWithPhone(text) {
-  if (!window.speechSynthesis) throw new Error('No voice available on this browser.');
+function phoneVoice(text) {
+  if (!window.speechSynthesis) return;
   const u = new SpeechSynthesisUtterance(text);
-  u.lang = S.lang;
+  u.lang = DEV.test(text) ? 'hi-IN' : S.lang;
   u.onend = () => setSpeaking(false);
-  setSpeaking(true);
-  speechSynthesis.speak(u);
+  setSpeaking(true); speechSynthesis.speak(u);
 }
 async function speak(text) {
   stopSpeaking();
   if (!text) return;
-  if (!S.elevenKey) { speakWithPhone(text); return; }
+  if (!S.elevenKey) return phoneVoice(text);
   setSpeaking(true);
   try {
     const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(S.voiceId)}?output_format=mp3_44100_128`, {
       method: 'POST',
       headers: { 'xi-api-key': S.elevenKey, 'content-type': 'application/json', accept: 'audio/mpeg' },
-      body: JSON.stringify({ text, model_id: 'eleven_flash_v2_5' }),
+      // eleven_v3 covers Marathi; flash is faster and cheaper for English-only
+      body: JSON.stringify({ text, model_id: DEV.test(text) ? 'eleven_v3' : 'eleven_flash_v2_5' }),
     });
-    if (!res.ok) throw new Error('Voice error ' + res.status);
+    if (!res.ok) throw new Error();
     const url = URL.createObjectURL(await res.blob());
     audio = new Audio(url);
-    audio.onended = () => { setSpeaking(false); URL.revokeObjectURL(url); };
+    audio.onended = () => { setSpeaking(false); URL.revokeObjectURL(url); audio = null; };
     await audio.play();
-  } catch (err) {
-    setStatus(err.message + ' — using the phone voice instead.');
-    speakWithPhone(text);
-  }
+  } catch { phoneVoice(text); }
 }
 
 // ---------- main flow ----------
-async function onStart() {
-  if (state === 'processing') return;
-  if (state === 'idle') {
-    stopSpeaking();
-    try {
-      if (S.sttEngine === 'scribe') await scribeStart();
-      else { phoneStart(); setStatus('Listening… press Stop when done.'); }
-      setState('recording');
-    } catch (err) { setStatus(err.message); }
+async function begin() {
+  stopSpeaking();
+  try {
+    if (useScribe()) await scribeStart(); else phoneStart();
+  } catch (e) {
+    const msg = e && e.name === 'NotAllowedError' ? 'Microphone is blocked. Allow it for this site in Chrome settings.' : e.message;
+    setState(adding ? 'result' : 'idle');
+    if (!adding) hint(msg, true); else $('note').textContent = msg;
+    adding = false;
     return;
   }
-  // recording → stop
-  setState('processing');
-  try {
-    const raw = S.sttEngine === 'scribe' ? await scribeStop() : await phoneStop();
-    $('raw').textContent = raw;
-    $('rawWrap').hidden = !raw;
-    if (!raw) { setStatus("Didn't catch anything. Try again, closer to the phone."); return; }
+  keepAwake();
+  setState('listening');
+  startTimer();
+}
 
-    let out = raw;
-    if (S.llmOn) { setStatus('Cleaning up…'); out = await cleanUp(raw); }
+async function finish() {
+  stopTimer();
+  setState('working');
+  try {
+    const heard = useScribe() ? await scribeStop() : await phoneStop();
+    if (!heard) {
+      releaseAwake();
+      if (adding) { adding = false; setState('result'); $('note').textContent = "Didn't catch anything that time."; return; }
+      setState('idle'); hint("Didn't catch that. Try again, a little closer.", true); return;
+    }
+    const prev = adding ? $('text').value.trim() : '';
+    let out;
+    if (S.llmOn) {
+      out = await tidy(prev ? `Existing message:\n${prev}\n\nMore dictation to add:\n${heard}` : heard);
+    } else {
+      out = prev ? prev + ' ' + heard : heard;
+    }
     $('text').value = out;
-    setStatus('Ready. Edit if needed, then copy, speak or send.');
+    $('note').textContent = DEV.test(out) ? 'Kept in the languages you spoke' : '';
+    adding = false;
+    setState('result');
     if (S.voiceOn) speak(out);
-  } catch (err) {
-    setStatus(err.message);
+  } catch (e) {
+    if (adding) { adding = false; setState('result'); $('note').textContent = e.message; }
+    else { setState('idle'); hint(e.message, true); }
   } finally {
-    setState('idle');
+    releaseAwake();
   }
 }
 
-// ---------- actions ----------
-async function copyText() {
-  const t = $('text').value;
-  if (!t) return;
-  try { await navigator.clipboard.writeText(t); }
-  catch { $('text').select(); document.execCommand('copy'); }
-  $('copyBtn').classList.add('done');
-  setStatus('Copied.');
-  setTimeout(() => $('copyBtn').classList.remove('done'), 1500);
-}
-function sendWhatsApp() {
-  const t = $('text').value; if (!t) return;
-  window.location.href = 'https://wa.me/?text=' + encodeURIComponent(t);
-}
-function sendEmail() {
-  const t = $('text').value; if (!t) return;
-  const subject = t.split('\n')[0].split(/\s+/).slice(0, 8).join(' ');
-  window.location.href = `mailto:${encodeURIComponent(S.emailTo || '')}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(t)}`;
-}
+$('orbBtn').onclick = () => {
+  if (state === 'idle') begin();
+  else if (state === 'listening') finish();
+};
+$('addBtn').onclick = () => { adding = true; setState('listening'); begin(); };
+$('clearBtn').onclick = () => { stopSpeaking(); $('text').value = ''; $('note').textContent = ''; adding = false; setState('idle'); };
 
-async function testKeys() {
-  readSettingsForm();
+// ---------- actions ----------
+const msg = () => $('text').value.trim();
+$('waBtn').onclick = () => { if (msg()) location.href = 'https://wa.me/?text=' + encodeURIComponent(msg()); };
+$('emailBtn').onclick = () => {
+  if (!msg()) return;
+  const subject = msg().split('\n')[0].split(/\s+/).slice(0, 8).join(' ');
+  location.href = `mailto:${encodeURIComponent(S.emailTo || '')}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(msg())}`;
+};
+$('speakBtn').onclick = () => (audio || (window.speechSynthesis && speechSynthesis.speaking) ? stopSpeaking() : speak(msg()));
+$('copyBtn').onclick = async () => {
+  if (!msg()) return;
+  try { await navigator.clipboard.writeText(msg()); } catch { $('text').select(); document.execCommand('copy'); }
+  $('copyLabel').textContent = 'Copied';
+  setTimeout(() => { $('copyLabel').textContent = 'Copy'; }, 1500);
+};
+
+// ---------- settings ----------
+$('settingsBtn').onclick = () => { fillForm(); $('testResult').textContent = ''; $('settings').showModal(); };
+$('saveBtn').onclick = () => readForm();
+$('testBtn').onclick = async () => {
+  readForm();
   const out = [];
   if (S.anthropicKey) {
-    try { await cleanUp('um so i i wanted to say hello'); out.push('Anthropic ✓'); }
-    catch (e) { out.push('Anthropic ✗ ' + e.message); }
+    try { await tidy('um so I I wanted to say hello'); out.push('Anthropic ✓'); } catch (e) { out.push('Anthropic ✗'); }
   } else out.push('Anthropic: no key');
   if (S.elevenKey) {
     try {
-      const r = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(S.voiceId)}`, {
-        method: 'POST',
-        headers: { 'xi-api-key': S.elevenKey, 'content-type': 'application/json' },
+      const r = await fetch('https://api.elevenlabs.io/v1/text-to-speech/' + encodeURIComponent(S.voiceId), {
+        method: 'POST', headers: { 'xi-api-key': S.elevenKey, 'content-type': 'application/json' },
         body: JSON.stringify({ text: 'Hi', model_id: 'eleven_flash_v2_5' }),
       });
-      out.push(r.ok ? 'ElevenLabs ✓' : 'ElevenLabs ✗ ' + r.status + ' ' + (await r.text()).slice(0, 120));
-    } catch (e) { out.push('ElevenLabs ✗ ' + e.message); }
-  } else out.push('ElevenLabs: no key (phone voice will be used)');
+      out.push(r.ok ? 'ElevenLabs ✓' : 'ElevenLabs ✗ ' + r.status);
+    } catch { out.push('ElevenLabs ✗'); }
+  } else out.push('ElevenLabs: no key');
   $('testResult').textContent = out.join(' · ');
-}
+};
 
-// ---------- wire up ----------
-$('llmToggle').checked = S.llmOn;
-$('voiceToggle').checked = S.voiceOn;
-$('llmToggle').onchange = (e) => { S.llmOn = e.target.checked; saveSettings(); };
-$('voiceToggle').onchange = (e) => { S.voiceOn = e.target.checked; saveSettings(); };
-startBtn.onclick = onStart;
-$('copyBtn').onclick = copyText;
-$('waBtn').onclick = sendWhatsApp;
-$('emailBtn').onclick = sendEmail;
-$('speakBtn').onclick = () => ($('speakLabel').textContent === 'Stop' ? stopSpeaking() : speak($('text').value));
-$('settingsBtn').onclick = () => { fillSettingsForm(); $('testResult').textContent = ''; $('settings').showModal(); };
-$('saveBtn').onclick = () => readSettingsForm();
-$('testBtn').onclick = testKeys;
+// first run
+setState('idle');
+if (!S.anthropicKey && !S.elevenKey) hint('First time? Tap the settings icon, top right, to add your keys.');
 
-if (!S.anthropicKey && !S.elevenKey) setStatus('First time? Tap ⚙ to add your keys. Then press Start.');
-
-if ('serviceWorker' in navigator && location.protocol === 'https:') {
-  navigator.serviceWorker.register('sw.js').catch(() => {});
-}
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});

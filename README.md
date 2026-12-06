@@ -1,12 +1,12 @@
 # Whisper to Words
 
-Press Start, speak close to the phone, and get a clean message to copy, speak aloud, or send by WhatsApp or email.
+Tap the orb, speak (any language, mixed is fine), and get a tidy message to send on WhatsApp, email, read aloud or copy.
 
-- Dictation: the phone's own (Chrome / Safari Web Speech API), or ElevenLabs Scribe for quiet speech
-- Cleanup: Claude Haiku via the Anthropic API (toggle "LLM active")
-- Voice: ElevenLabs text-to-speech, falls back to the phone's voice (toggle "Voice active" to speak automatically)
+- Dictation: ElevenLabs Scribe (auto-detects language) or the phone's own
+- Tidy-up: Claude Haiku via the Anthropic API (switch in Settings)
+- Voice: ElevenLabs, falls back to the phone's voice
+- Screen stays awake while recording; Add more and Start over on the message screen
 
-Static site, no server. API keys are entered in Settings and stored only in that phone's browser.
+Static site, no server. API keys are entered in Settings and stored only on that phone.
 
-## Use
-Open the GitHub Pages URL in Chrome on Android → ⋮ → Add to Home screen. Tap ⚙ and paste your keys.
+Open https://juubito899.github.io/whisper-to-words/ in Chrome on Android, then ⋮ → Add to Home screen.
