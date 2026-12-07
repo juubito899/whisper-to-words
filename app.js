@@ -15,7 +15,9 @@ const DEFAULTS = {
   lang: 'en-AU',
   emailTo: '',
   llmOn: true,
-  voiceOn: false,
+  voiceOn: true,
+  autoStart: true,     // start listening as soon as the app opens
+  silenceSecs: '5',    // stop by itself after this many seconds of quiet ('0' = never)
 };
 
 // ---------- settings (v2 store; carries keys over from v1) ----------
@@ -32,8 +34,8 @@ let S = loadSettings();
 if (S.voiceId === 'JBFqnCBsd6RMkjVDRZzb') S.voiceId = DEFAULTS.voiceId;
 const save = () => { try { localStorage.setItem('w2w2', JSON.stringify(S)); } catch {} };
 
-const TEXT_FIELDS = ['anthropicKey', 'elevenKey', 'googleKey', 'ttsEngine', 'googleVoice', 'sttEngine', 'googleLang', 'lang', 'voiceId', 'model', 'emailTo'];
-const BOOL_FIELDS = ['llmOn', 'voiceOn'];
+const TEXT_FIELDS = ['silenceSecs', 'anthropicKey', 'elevenKey', 'googleKey', 'ttsEngine', 'googleVoice', 'sttEngine', 'googleLang', 'lang', 'voiceId', 'model', 'emailTo'];
+const BOOL_FIELDS = ['llmOn', 'voiceOn', 'autoStart'];
 function fillForm() {
   TEXT_FIELDS.forEach((f) => { $(f).value = S[f] || ''; });
   BOOL_FIELDS.forEach((f) => { $(f).checked = !!S[f]; });
@@ -47,6 +49,8 @@ function readForm() {
 }
 // One-time switch of existing installs from ElevenLabs listening to Google listening.
 if (!S.sttToGoogle) { S.sttEngine = 'google'; S.sttToGoogle = true; save(); }
+// One-time switch on of hands-free mode (auto start, auto stop, auto read aloud) for existing installs.
+if (!S.handsFree) { S.voiceOn = true; S.autoStart = true; S.silenceSecs = '5'; S.handsFree = true; save(); }
 // Which listening engine to use: the chosen one if its key is there, else the next that works.
 function sttMode() {
   const has = { google: !!S.googleKey, scribe: !!S.elevenKey, phone: true };
@@ -144,7 +148,9 @@ function startTimer() {
   t0 = Date.now();
   const tick = () => {
     const s = Math.floor((Date.now() - t0) / 1000);
-    hint(`<span class="t">${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}</span> · tap to finish`);
+    const limit = Number(S.silenceSecs) || 0, quiet = (Date.now() - vad.last) / 1000;
+    const tail = limit && quiet >= 2 && limit - quiet > 0 ? `finishing in ${Math.ceil(limit - quiet)}…` : 'tap to finish';
+    hint(`<span class="t">${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}</span> · ${tail}`);
   };
   tick(); timer = setInterval(tick, 500);
 }
@@ -160,6 +166,73 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && (state === 'listening' || state === 'working')) keepAwake();
 });
 
+// ---------- start/stop cues: a soft chime, a light ripple and a short buzz ----------
+let cueCtx = null;
+function chime(up) {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    cueCtx = cueCtx || new AC();
+    if (cueCtx.state === 'suspended') cueCtx.resume();
+    const notes = up ? [659.25, 987.77] : [880, 587.33]; // E5→B5 rising to start, A5→D5 falling to stop
+    const t0 = cueCtx.currentTime + 0.02;
+    notes.forEach((f, i) => {
+      const o = cueCtx.createOscillator(), g = cueCtx.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      const t = t0 + i * 0.11;
+      g.gain.setValueAtTime(0, t);
+      g.gain.linearRampToValueAtTime(0.18, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + 0.32);
+      o.connect(g); g.connect(cueCtx.destination);
+      o.start(t); o.stop(t + 0.34);
+    });
+  } catch {}
+}
+function ping() {
+  const w = $('orbBtn');
+  w.classList.remove('ping'); void w.offsetWidth; w.classList.add('ping');
+  setTimeout(() => w.classList.remove('ping'), 1300);
+}
+function cueStart() { chime(true); ping(); try { navigator.vibrate && navigator.vibrate(40); } catch {} }
+function cueStop() { chime(false); try { navigator.vibrate && navigator.vibrate([30, 60, 30]); } catch {} }
+
+// ---------- silence detection: stop by itself after a few quiet seconds ----------
+// Measures loudness 10 times a second against a running noise floor, so it works for whispers too.
+const vad = { ctx: null, an: null, buf: null, iv: null, last: 0, heard: false, floor: null, quietUntil: 0 };
+function vadStart(stream) {
+  vad.last = Date.now(); vad.heard = false; vad.floor = null; vad.an = null;
+  vad.quietUntil = Date.now() + 700; // ignore the start chime
+  if (stream) {
+    try {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      vad.ctx = new AC();
+      vad.an = vad.ctx.createAnalyser(); vad.an.fftSize = 1024;
+      vad.ctx.createMediaStreamSource(stream).connect(vad.an);
+      vad.buf = new Float32Array(vad.an.fftSize);
+    } catch { vad.an = null; }
+  }
+  clearInterval(vad.iv);
+  vad.iv = setInterval(vadTick, 100);
+}
+function vadVoice() { if (Date.now() < vad.quietUntil) return; vad.last = Date.now(); vad.heard = true; }
+function vadTick() {
+  if (state !== 'listening') return;
+  if (vad.an && Date.now() > vad.quietUntil) {
+    vad.an.getFloatTimeDomainData(vad.buf);
+    let sum = 0; for (let i = 0; i < vad.buf.length; i++) sum += vad.buf[i] * vad.buf[i];
+    const rms = Math.sqrt(sum / vad.buf.length);
+    if (vad.floor === null || rms < vad.floor) vad.floor = rms;
+    if (rms > Math.max(vad.floor * 2.5, vad.floor + 0.004)) vadVoice();
+    else vad.floor = vad.floor * 0.97 + rms * 0.03; // the floor follows the room slowly
+  }
+  const limit = Number(S.silenceSecs) || 0;
+  if (limit && (Date.now() - vad.last) / 1000 >= limit) finish(true);
+}
+function vadStop() {
+  clearInterval(vad.iv); vad.iv = null;
+  try { vad.ctx && vad.ctx.close(); } catch {}
+  vad.ctx = null; vad.an = null;
+}
+
 // ---------- dictation A: ElevenLabs Scribe (any language, auto-detected) ----------
 const rec = { mr: null, chunks: [], stream: null };
 async function scribeStart() {
@@ -171,6 +244,7 @@ async function scribeStart() {
   rec.mr = new MediaRecorder(rec.stream, mime ? { mimeType: mime } : undefined);
   rec.mr.ondataavailable = (e) => { if (e.data.size) rec.chunks.push(e.data); };
   rec.mr.start(1000);
+  vadStart(rec.stream);
 }
 function scribeStop(transcribe = scribe) {
   return new Promise((resolve, reject) => {
@@ -258,7 +332,7 @@ function phoneStart() {
   ph.text = ''; ph.session = ''; ph.want = true;
   const r = new SR();
   r.lang = S.lang; r.continuous = false; r.interimResults = true;
-  r.onresult = (e) => { ph.session = Array.from(e.results).map((x) => x[0].transcript).join(' '); };
+  r.onresult = (e) => { ph.session = Array.from(e.results).map((x) => x[0].transcript).join(' '); vadVoice(); };
   r.onerror = (e) => { if (e.error === 'not-allowed' || e.error === 'service-not-allowed' || e.error === 'network') ph.want = false; };
   r.onend = () => {
     if (ph.session.trim()) ph.text = (ph.text + ' ' + ph.session.trim()).trim();
@@ -267,6 +341,7 @@ function phoneStart() {
     if (ph.done) { const d = ph.done; ph.done = null; d(ph.text); }
   };
   ph.r = r; r.start();
+  vadStart(null);
 }
 function phoneStop() {
   return new Promise((resolve) => {
@@ -353,8 +428,10 @@ function phoneVoice(text) {
   if (v) { u.voice = v; u.lang = v.lang; } else u.lang = 'en-IN';
   u.pitch = 1.15; u.rate = 1.0; // a touch higher and lighter sounds happier
   u.onend = () => setSpeaking(false);
+  u.onerror = (e) => { setSpeaking(false); if (e.error === 'not-allowed') tapToHear(); };
   setSpeaking(true); speechSynthesis.speak(u);
 }
+function tapToHear() { $('note').textContent = 'Tap "Read aloud" to hear it.'; }
 // Lists read better aloud without the "-" markers; each item becomes its own sentence.
 const forSpeech = (t) => t.split('\n').map((l) => l.replace(/^\s*[-•*]\s+/, '').trim()).filter(Boolean)
   .map((l) => (/[.!?:,]$/.test(l) ? l : l + '.')).join(' ');
@@ -414,7 +491,10 @@ async function speak(text) {
     audio = new Audio(src);
     audio.onended = () => { setSpeaking(false); if (src.startsWith('blob:')) URL.revokeObjectURL(src); audio = null; };
     await audio.play();
-  } catch (e) { report(e, " Reading with the phone's own voice for now."); phoneVoice(text); }
+  } catch (e) {
+    if (e && e.name === 'NotAllowedError') { setSpeaking(false); audio = null; return tapToHear(); } // phone blocked sound without a tap
+    report(e, " Reading with the phone's own voice for now."); phoneVoice(text);
+  }
 }
 
 // ---------- main flow ----------
@@ -431,11 +511,24 @@ async function begin() {
   }
   keepAwake();
   setState('listening');
+  cueStart();
   startTimer();
 }
 
-async function finish() {
+async function finish(auto = false) {
+  if (state !== 'listening') return;
   stopTimer();
+  cueStop();
+  const heardAny = vad.heard;
+  vadStop();
+  // Stopped by silence and nothing was said at all: don't send empty audio anywhere.
+  if (auto && !heardAny) {
+    if (sttMode() === 'phone') { ph.want = false; try { ph.r.abort(); } catch {} } else scribeCancel();
+    releaseAwake();
+    if (adding) { adding = false; setState('result'); $('note').textContent = "Didn't hear anything. Tap Add more to try again."; }
+    else { setState('idle'); hint("Didn't hear anything. Tap the orb to try again."); }
+    return;
+  }
   setState('working');
   try {
     const mode = sttMode();
@@ -471,10 +564,20 @@ async function finish() {
 
 $('orbBtn').onclick = () => {
   if (state === 'idle') begin();
-  else if (state === 'listening') finish();
+  else if (state === 'listening') finish(false);
 };
 $('addBtn').onclick = () => { adding = true; setState('listening'); begin(); };
-$('clearBtn').onclick = () => { stopSpeaking(); $('text').value = ''; $('note').textContent = ''; adding = false; setState('idle'); };
+$('clearBtn').onclick = () => { stopSpeaking(); $('text').value = ''; $('note').textContent = ''; adding = false; setState('idle'); autoListen(); };
+
+// ---------- hands-free: start listening as soon as the app opens ----------
+const hasKeys = () => !!(S.googleKey || S.elevenKey);
+function autoListen() {
+  if (!S.autoStart || state !== 'idle' || !hasKeys() || $('settings').open) return;
+  begin();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') autoListen(); // reopening the app from the home screen
+});
 
 // ---------- actions ----------
 const msg = () => $('text').value.trim();
@@ -542,6 +645,7 @@ $('alertClose').onclick = () => { Object.values(problems).forEach((p) => { p.dis
 // first run
 showAlert();
 setState('idle');
-if (!S.anthropicKey && !S.elevenKey) hint('First time? Tap the settings icon, top right, to add your keys.');
+if (!hasKeys() && !S.anthropicKey) hint('First time? Tap the settings icon, top right, to add your keys.');
+else autoListen();
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});

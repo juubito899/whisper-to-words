@@ -68,6 +68,15 @@
 
       <label class="sw"><span>Tidy up with AI<small>Off shows exactly what was heard</small></span><input type="checkbox" id="llmOn"></label>
       <label class="sw"><span>Read aloud automatically<small>Speaks the message as soon as it's ready</small></span><input type="checkbox" id="voiceOn"></label>
+      <label class="sw"><span>Start listening when the app opens<small>No need to tap the orb first</small></span><input type="checkbox" id="autoStart"></label>
+      <label>Stop by itself after
+        <select id="silenceSecs">
+          <option value="3">3 seconds of quiet</option>
+          <option value="5">5 seconds of quiet</option>
+          <option value="8">8 seconds of quiet</option>
+          <option value="0">Never (tap the orb to finish)</option>
+        </select>
+      </label>
 
       <label>Anthropic API key<input type="password" id="anthropicKey" autocomplete="off" placeholder="sk-ant-..."></label>
       <label>ElevenLabs API key<input type="password" id="elevenKey" autocomplete="off" placeholder="sk_..."></label>
