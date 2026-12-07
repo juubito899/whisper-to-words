@@ -28,6 +28,7 @@ svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width:
 }
 .top { display: flex; justify-content: space-between; align-items: center; min-height: 44px; }
 .updated { font-size: 12px; color: var(--m); opacity: .7; font-variant-numeric: tabular-nums; }
+.updated.stale { opacity: 1; color: var(--a); text-decoration: underline; cursor: pointer; min-height: 32px; display: inline-flex; align-items: center; }
 
 /* problem warning: credits out, key expired, offline */
 .alert { display: flex; gap: 12px; align-items: flex-start; margin: 6px 0 4px; padding: 14px 16px;

@@ -6,5 +6,5 @@ Full handover: https://claude.ai/artifact/GPHnNgvYuuGbHJogSZ5A5P
 - Live at https://juubito899.github.io/whisper-to-words/ (GitHub Pages from `main`). Push to `main` to deploy.
 - No server. API keys live only in the phone's localStorage (`w2w2`); never put keys in code.
 - Design: Midnight Note (dark aubergine, marbled orb `img/orb.webp`, Instrument Serif + Sora). Keep it light: no backdrop blur, motion only while listening/working.
-- Bump `CACHE` in `sw.js` when shell files change.
+- On every push: bump `CACHE` in `sw.js` and set `BUILD` in `app.js` to the current UTC time (ISO). The top-left label shows BUILD; if GitHub's pushed_at is newer it becomes "New version ready · tap to update".
 - Pull before editing: Yash sometimes uploads via the GitHub website.

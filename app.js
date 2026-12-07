@@ -628,15 +628,32 @@ $('testBtn').onclick = async () => {
 };
 
 // ---------- last updated (time of the last push to GitHub) ----------
-function showUpdated(iso) {
-  const d = new Date(iso);
-  if (isNaN(d)) return;
-  $('updated').textContent = 'Updated ' + d.toLocaleString('en-AU', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+// BUILD = when this version was pushed (stamped at each push). The label shows the version that is
+// actually running; if GitHub has something newer, it turns into a tap-to-update link.
+const BUILD = '2026-12-07T01:36:51Z';
+const fmtTime = (iso) => new Date(iso).toLocaleString('en-AU', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+$('updated').textContent = 'Updated ' + fmtTime(BUILD);
+async function hardUpdate() {
+  $('updated').textContent = 'Updating…';
+  try {
+    const regs = await navigator.serviceWorker.getRegistrations();
+    await Promise.all(regs.map((r) => r.update()));
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+  } catch {}
+  location.reload();
 }
-try { const c = localStorage.getItem('w2wUpdated'); if (c) showUpdated(c); } catch {}
 fetch('https://api.github.com/repos/juubito899/whisper-to-words', { cache: 'no-store' })
   .then((r) => (r.ok ? r.json() : null))
-  .then((j) => { if (j && j.pushed_at) { showUpdated(j.pushed_at); try { localStorage.setItem('w2wUpdated', j.pushed_at); } catch {} } })
+  .then((j) => {
+    if (!j || !j.pushed_at) return;
+    if (Date.parse(j.pushed_at) - Date.parse(BUILD) > 3 * 60 * 1000) {
+      const u = $('updated');
+      u.textContent = 'New version ready · tap to update';
+      u.classList.add('stale');
+      u.onclick = hardUpdate;
+    }
+  })
   .catch(() => {});
 
 $('alertSettings').onclick = () => $('settingsBtn').click();
@@ -648,4 +665,15 @@ setState('idle');
 if (!hasKeys() && !S.anthropicKey) hint('First time? Tap the settings icon, top right, to add your keys.');
 else autoListen();
 
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' })
+    .then((reg) => { document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reg.update().catch(() => {}); }); })
+    .catch(() => {});
+  // When a new version takes over, reload once so its code runs (but never mid-recording).
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (reloaded) return;
+    if (state === 'idle' || state === 'result') { reloaded = true; location.reload(); }
+    else { const u = $('updated'); u.textContent = 'New version ready · tap to update'; u.classList.add('stale'); u.onclick = hardUpdate; }
+  });
+}
